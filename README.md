@@ -1,36 +1,107 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# games-platform-ui
 
-## Getting Started
+Real-time two-player Tic Tac Toe built with Next.js, shadcn/ui, and Tailwind. Designed to connect to a Python (FastAPI) WebSocket backend — currently wired with a full mock layer so the UI can be developed and tested independently.
 
-First, run the development server:
+## Stack
+
+- **Next.js 16** (App Router, TypeScript)
+- **shadcn/ui** + **Tailwind CSS v4**
+- **bun** (package manager + dev server)
+
+## Getting started
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
+bun install
 bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000). The mock API simulates a full game — create a game, copy the code, open a second tab, and join with it. The mock opponent auto-joins after ~2 seconds and plays random moves.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Project structure
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```
+app/
+  page.tsx                    # Home: create or join a game
+  game/[code]/page.tsx        # Game room (waiting → playing → game over)
 
-## Learn More
+components/
+  home/
+    CreateGameForm.tsx         # Name input + create → stores session, redirects
+    JoinGameForm.tsx           # Name + code input → join + redirect
+  game/
+    WaitingRoom.tsx            # Displays shareable game code while waiting
+    GameBoard.tsx              # Interactive 3×3 grid
+    GameStatus.tsx             # Turn indicator / win / draw banner
 
-To learn more about Next.js, take a look at the following resources:
+hooks/
+  useGameSocket.ts             # All real-time game logic (mock + real stubs)
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+lib/
+  types.ts                     # Shared TypeScript types + WebSocket message shapes
+  mock-api.ts                  # HTTP mock for create/join (real API stubs inside)
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Connecting the real API
 
-## Deploy on Vercel
+The project is scaffolded to make the API swap straightforward. Search for these markers:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+| Marker | File | What to replace |
+|---|---|---|
+| `TODO: REAL API` | `lib/mock-api.ts` | `fetch()` calls to `POST /games` and `POST /games/{code}/join` |
+| `TODO: REAL WEBSOCKET` | `hooks/useGameSocket.ts` | `new WebSocket(url)` + `onmessage` / `onclose` handlers |
+| `TODO: REAL AUTH` | `app/game/[code]/page.tsx`, both form components | `sessionStorage` reads → your auth session (e.g. NextAuth `useSession`) |
+| `TODO: DISCONNECT HANDLING` | `hooks/useGameSocket.ts` | Reconnect logic or forfeit behavior on `ws.onclose` |
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Set these env vars when the backend is ready:
+
+```bash
+# .env.local
+NEXT_PUBLIC_API_URL=http://localhost:8000
+NEXT_PUBLIC_WS_URL=ws://localhost:8000
+```
+
+## Expected Python API contract
+
+The backend should be a **FastAPI** app with:
+
+```
+POST   /games                       → { gameCode, playerId, playerSymbol }
+POST   /games/{code}/join           → { gameCode, playerId, playerSymbol }
+                                      404 if not found, 409 if full
+WS     /games/{code}/ws?playerId=…  → real-time game channel
+```
+
+### WebSocket message protocol
+
+**Server → Client:**
+
+```jsonc
+{ "type": "game_state",      "payload": { /* full GameState */ } }
+{ "type": "player_joined",   "payload": { "players": [...] } }
+{ "type": "move_made",       "payload": { "board": [...], "currentTurnPlayerId": "…" } }
+{ "type": "game_over",       "payload": { "board": [...], "winner": "playerId | draw" } }
+{ "type": "rematch_request", "payload": { "requestedBy": "playerId" } }
+{ "type": "rematch_start",   "payload": { /* full fresh GameState */ } }
+{ "type": "error",           "payload": { "message": "…" } }
+```
+
+**Client → Server:**
+
+```jsonc
+{ "type": "make_move",       "payload": { "cellIndex": 0 } }   // 0–8
+{ "type": "request_rematch", "payload": {} }
+```
+
+All types are defined in `lib/types.ts`.
+
+## Game flow
+
+```
+Home → Create Game → /game/[code] (waiting room, shows shareable code)
+                         ↓  opponent joins
+                     Playing (real-time moves)
+                         ↓  win or draw
+                     Game over (rematch or leave)
+```
+
+Two players max per game — the backend should enforce this via the 409 response on join.
