@@ -122,7 +122,13 @@ export function useGameSocket({
       }
     };
 
-    return () => ws.close(1000, "navigating away");
+    return () => {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    };
   }, [wsUrl]);
 
   const makeMove = useCallback((cellIndex: number) => {
