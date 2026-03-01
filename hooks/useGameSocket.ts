@@ -3,275 +3,153 @@
 /**
  * useGameSocket.ts
  *
- * Manages the real-time game connection. In production this opens a WebSocket
- * to the Python backend. For now, all WebSocket logic is replaced with a local
- * state simulation so the UI can be built and tested end-to-end.
+ * Opens a WebSocket to the Python backend and manages real-time game state.
  *
- * Search for "TODO: REAL WEBSOCKET" to find every swap point.
+ * Connection: WS /games/{code}/ws?token={player_token}
+ * The server sends a full game_state snapshot on connect and after every event.
+ * The client only sends intents (make_move, request_rematch) — never state.
  *
- * Python WebSocket message protocol:
- *   Server → Client messages:
- *     { type: "game_state",      payload: GameState }
- *     { type: "player_joined",   payload: { players } }
- *     { type: "move_made",       payload: { board, currentTurnPlayerId } }
- *     { type: "game_over",       payload: { board, winner } }
- *     { type: "rematch_start",   payload: GameState }   // fresh board
- *     { type: "rematch_request", payload: { requestedBy: playerId } }
- *     { type: "error",           payload: { message } }
+ * Server → Client message types:
+ *   game_state      Full GameState snapshot (on connect, after every move, on rematch start)
+ *   rematch_request One player asked for rematch; payload.requested_by = player_id
+ *   rematch_start   Both agreed; payload is a fresh GameState
+ *   error           Server-side validation failure; payload.message explains why
  *
- *   Client → Server messages:
- *     { type: "make_move",      payload: { cellIndex } }
- *     { type: "request_rematch", payload: {} }
+ * Client → Server message types:
+ *   make_move       { cell_index: 0–8 }
+ *   request_rematch {}
+ *
+ * WebSocket close codes set by the server:
+ *   4001  Invalid or expired player token
+ *   4002  Game already has 2 players
+ *   4004  Game not found
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BoardCell, GameState, PlayerSymbol } from "@/lib/types";
+import type { GameState, ServerMessage } from "@/lib/types";
 
 export interface UseGameSocketOptions {
-  gameCode: string;
+  /** Pre-built WS URL including ?token= query param. Use buildWebSocketUrl(). */
+  wsUrl: string;
+  /** This player's server-assigned ID — used by UI components to identify "me". */
   playerId: string;
-  playerName: string;
-  playerSymbol: PlayerSymbol;
-  /** Only true for the player who created the game */
-  isHost: boolean;
 }
 
 export interface UseGameSocketReturn {
   gameState: GameState | null;
-  /** Whether we're currently connected (or "connected" in mock mode) */
   connected: boolean;
-  /** Error string if something went wrong */
+  /**
+   * Fatal error — replaces the game UI entirely.
+   * Set on close codes 4001/4002/4004 or a WS onerror.
+   */
   error: string | null;
-  /** Send a move to the server */
+  /**
+   * True when the socket closed unexpectedly mid-game (not a fatal code).
+   * Shows a reconnect banner rather than replacing the whole page.
+   */
+  connectionLost: boolean;
   makeMove: (cellIndex: number) => void;
-  /** Request a rematch after the game ends */
   requestRematch: () => void;
-  /** True when the opponent has requested a rematch and we haven't yet */
+  /** True when the opponent has requested a rematch and we haven't responded yet. */
   opponentWantsRematch: boolean;
 }
 
-// ─── Win-detection helper (used by the mock; real logic lives in the backend) ─
+// ─── Close code → user-facing error message ────────────────────────────────────
 
-const WIN_LINES = [
-  [0, 1, 2],
-  [3, 4, 5],
-  [6, 7, 8],
-  [0, 3, 6],
-  [1, 4, 7],
-  [2, 5, 8],
-  [0, 4, 8],
-  [2, 4, 6],
-];
+const FATAL_CLOSE_MESSAGES: Record<number, string> = {
+  4001: "Your session is no longer valid. Please return home and start a new game.",
+  4002: "This game already has two players and cannot be joined.",
+  4004: "This game doesn't exist. The code may be incorrect or the game may have ended.",
+};
 
-function checkWinner(board: BoardCell[]): PlayerSymbol | "draw" | null {
-  for (const [a, b, c] of WIN_LINES) {
-    if (board[a] && board[a] === board[b] && board[a] === board[c]) {
-      return board[a] as PlayerSymbol;
-    }
-  }
-  if (board.every(Boolean)) return "draw";
-  return null;
-}
-
-// ─── Hook ─────────────────────────────────────────────────────────────────────
+// ─── Hook ──────────────────────────────────────────────────────────────────────
 
 export function useGameSocket({
-  gameCode,
+  wsUrl,
   playerId,
-  playerName,
-  playerSymbol,
-  isHost,
 }: UseGameSocketOptions): UseGameSocketReturn {
   const [gameState, setGameState] = useState<GameState | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [connectionLost, setConnectionLost] = useState(false);
   const [opponentWantsRematch, setOpponentWantsRematch] = useState(false);
 
-  // TODO: REAL WEBSOCKET — replace with: const wsRef = useRef<WebSocket | null>(null);
-  const mockOpponentIdRef = useRef<string>("opponent-" + Math.random().toString(36).slice(2, 6));
+  const wsRef = useRef<WebSocket | null>(null);
 
-  // ── Initial state builder ──────────────────────────────────────────────────
-  const buildInitialState = useCallback((): GameState => {
-    const myPlayer = { id: playerId, name: playerName, symbol: playerSymbol };
-    return {
-      code: gameCode,
-      status: isHost ? "waiting" : "playing",
-      board: Array(9).fill(null),
-      players: isHost
-        ? [myPlayer]
-        : [
-            // When joining, we create a placeholder for the host; the real
-            // server sends the authoritative player list in the first game_state message.
-            { id: "host-placeholder", name: "Opponent", symbol: "X" },
-            myPlayer,
-          ],
-      currentTurnPlayerId: isHost ? null : "host-placeholder",
-      winner: null,
-    };
-  }, [gameCode, isHost, playerId, playerName, playerSymbol]);
-
-  // ── Connection effect ──────────────────────────────────────────────────────
   useEffect(() => {
-    // TODO: REAL WEBSOCKET — replace this entire effect with:
-    // ┌─────────────────────────────────────────────────────────────────────────
-    // │ const ws = new WebSocket(wsUrl); // wsUrl comes from buildWebSocketUrl()
-    // │ wsRef.current = ws;
-    // │
-    // │ ws.onopen = () => setConnected(true);
-    // │
-    // │ ws.onmessage = (event) => {
-    // │   const msg: ServerMessage = JSON.parse(event.data);
-    // │   handleServerMessage(msg);
-    // │ };
-    // │
-    // │ ws.onerror = () => setError("Connection error. Please refresh.");
-    // │
-    // │ ws.onclose = () => {
-    // │   setConnected(false);
-    // │   // TODO: DISCONNECT HANDLING — implement reconnect logic or forfeit here
-    // │ };
-    // │
-    // │ return () => ws.close();
-    // └─────────────────────────────────────────────────────────────────────────
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
 
-    // MOCK: Simulate instant connection
-    setConnected(true);
-    setGameState(buildInitialState());
+    ws.onopen = () => setConnected(true);
 
-    if (!isHost) {
-      // Joiner: the game starts immediately (host is already waiting)
-      return;
-    }
+    ws.onmessage = (event) => {
+      const msg: ServerMessage = JSON.parse(event.data);
 
-    // Host: simulate opponent joining after a short delay
-    const joinTimer = setTimeout(() => {
-      const opponentId = mockOpponentIdRef.current;
-      setGameState((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          status: "playing",
-          players: [
-            prev.players[0],
-            { id: opponentId, name: "Opponent (Mock)", symbol: "O" },
-          ],
-          currentTurnPlayerId: prev.players[0].id, // X goes first
-        };
-      });
-    }, 2000);
+      if (msg.type === "game_state" || msg.type === "rematch_start") {
+        setGameState(msg.payload as GameState);
+        // Clear rematch flag whenever a state sync arrives (covers rematch_start too)
+        setOpponentWantsRematch(false);
+      }
 
-    return () => clearTimeout(joinTimer);
-  }, [buildInitialState, isHost]);
+      if (msg.type === "rematch_request") {
+        setOpponentWantsRematch(true);
+      }
 
-  // ── Make move ─────────────────────────────────────────────────────────────
-  const makeMove = useCallback(
-    (cellIndex: number) => {
-      // TODO: REAL WEBSOCKET — replace with:
-      // ┌───────────────────────────────────────────────────────────────────────
-      // │ if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-      // │ const msg: ClientMessage = {
-      // │   type: "make_move",
-      // │   payload: { cellIndex },
-      // │ };
-      // │ wsRef.current.send(JSON.stringify(msg));
-      // │ // State update comes back from the server via onmessage
-      // └───────────────────────────────────────────────────────────────────────
+      if (msg.type === "error") {
+        // Non-fatal server validation error (e.g. "Not your turn") — log only.
+        // The board stays visible; the player can keep playing.
+        console.warn("[ws] server error:", msg.payload.message);
+      }
+    };
 
-      // MOCK: apply move locally and simulate opponent response
-      setGameState((prev) => {
-        if (!prev || prev.status !== "playing") return prev;
-        if (prev.board[cellIndex]) return prev; // cell already taken
-        if (prev.currentTurnPlayerId !== playerId) return prev; // not our turn
+    ws.onerror = () => {
+      setError("Connection error. Please refresh and try again.");
+    };
 
-        const newBoard = [...prev.board];
-        newBoard[cellIndex] = playerSymbol;
+    ws.onclose = (event) => {
+      setConnected(false);
 
-        const winnerSymbol = checkWinner(newBoard);
-        const winnerPlayer = winnerSymbol
-          ? winnerSymbol === "draw"
-            ? "draw"
-            : prev.players.find((p) => p.symbol === winnerSymbol)?.id ?? null
-          : null;
+      const fatalMessage = FATAL_CLOSE_MESSAGES[event.code];
+      if (fatalMessage) {
+        // Replace the whole page with an error card
+        setError(fatalMessage);
+      } else if (event.code !== 1000 && event.code !== 1001) {
+        // Unexpected mid-game disconnect — show a reconnect banner over the board
+        setConnectionLost(true);
+        // TODO: DISCONNECT HANDLING — implement reconnect logic or forfeit here.
+        // Options: retry new WebSocket with exponential backoff,
+        // or notify the server to forfeit after a grace period.
+      }
+    };
 
-        const opponentId = prev.players.find((p) => p.id !== playerId)?.id ?? null;
+    return () => ws.close(1000, "navigating away");
+  }, [wsUrl]);
 
-        return {
-          ...prev,
-          board: newBoard,
-          status: winnerSymbol ? "game_over" : "playing",
-          currentTurnPlayerId: winnerSymbol ? null : opponentId,
-          winner: winnerPlayer,
-        };
-      });
-
-      // MOCK: simulate opponent move after a short think delay
-      setTimeout(() => {
-        setGameState((prev) => {
-          if (!prev || prev.status !== "playing") return prev;
-          // Only move if it's actually the opponent's turn (i.e. our move didn't end the game)
-          if (prev.currentTurnPlayerId === playerId) return prev;
-
-          const emptyIndices = prev.board
-            .map((cell, i) => (cell === null ? i : -1))
-            .filter((i) => i !== -1);
-          if (emptyIndices.length === 0) return prev;
-
-          const opponentSymbol: PlayerSymbol = playerSymbol === "X" ? "O" : "X";
-          const pick = emptyIndices[Math.floor(Math.random() * emptyIndices.length)];
-          const newBoard = [...prev.board];
-          newBoard[pick] = opponentSymbol;
-
-          const winnerSymbol = checkWinner(newBoard);
-          const winnerPlayer = winnerSymbol
-            ? winnerSymbol === "draw"
-              ? "draw"
-              : prev.players.find((p) => p.symbol === winnerSymbol)?.id ?? null
-            : null;
-
-          return {
-            ...prev,
-            board: newBoard,
-            status: winnerSymbol ? "game_over" : "playing",
-            currentTurnPlayerId: winnerSymbol ? null : playerId,
-            winner: winnerPlayer,
-          };
-        });
-      }, 800);
-    },
-    [playerId, playerSymbol]
-  );
-
-  // ── Request rematch ────────────────────────────────────────────────────────
-  const requestRematch = useCallback(() => {
-    // TODO: REAL WEBSOCKET — replace with:
-    // ┌───────────────────────────────────────────────────────────────────────
-    // │ if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    // │ const msg: ClientMessage = { type: "request_rematch", payload: {} };
-    // │ wsRef.current.send(JSON.stringify(msg));
-    // │ // Server will broadcast rematch_request to the other player,
-    // │ // and rematch_start to both when both have agreed.
-    // └───────────────────────────────────────────────────────────────────────
-
-    // MOCK: immediately reset the board (as if both agreed)
-    setOpponentWantsRematch(false);
-    setGameState((prev) => {
-      if (!prev) return prev;
-      // Swap who goes first on rematch (opposite of last game)
-      const [p1, p2] = prev.players;
-      return {
-        ...prev,
-        status: "playing",
-        board: Array(9).fill(null),
-        winner: null,
-        currentTurnPlayerId: p1.symbol === "X" ? p1.id : p2?.id ?? p1.id,
-      };
-    });
+  const makeMove = useCallback((cellIndex: number) => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({
+      type: "make_move",
+      payload: { cell_index: cellIndex },
+    }));
+    // Do NOT update local state here — wait for the server's game_state broadcast.
   }, []);
+
+  const requestRematch = useCallback(() => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({ type: "request_rematch", payload: {} }));
+    // Server broadcasts rematch_request to opponent.
+    // When both have requested, server sends rematch_start to both.
+  }, []);
+
+  // playerId is not used inside the hook — it's passed through for callers
+  // (e.g. GameBoard and GameStatus) to identify which player is "me".
+  void playerId;
 
   return {
     gameState,
     connected,
     error,
+    connectionLost,
     makeMove,
     requestRematch,
     opponentWantsRematch,

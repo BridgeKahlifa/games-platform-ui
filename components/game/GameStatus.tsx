@@ -9,7 +9,7 @@ interface GameStatusProps {
 }
 
 export function GameStatus({ gameState, myPlayerId }: GameStatusProps) {
-  const { status, currentTurnPlayerId, winner, players } = gameState;
+  const { status, current_turn_player_id, winner, players } = gameState;
 
   const me = players.find((p) => p.id === myPlayerId);
   const opponent = players.find((p) => p.id !== myPlayerId);
@@ -37,7 +37,7 @@ export function GameStatus({ gameState, myPlayerId }: GameStatusProps) {
     );
   }
 
-  const isMyTurn = currentTurnPlayerId === myPlayerId;
+  const isMyTurn = current_turn_player_id === myPlayerId;
 
   return (
     <div className="flex items-center justify-between w-full px-2">

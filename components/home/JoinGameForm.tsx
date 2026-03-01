@@ -14,7 +14,7 @@ export function JoinGameForm() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!name.trim() || !code.trim()) return;
 
@@ -22,18 +22,19 @@ export function JoinGameForm() {
     setError(null);
 
     try {
-      const { gameCode, playerId, playerSymbol } = await joinGame(
+      const { game_code, player_id, player_symbol, player_token } = await joinGame(
         code.trim(),
         name.trim()
       );
 
       // TODO: REAL AUTH — same note as CreateGameForm; swap for proper session storage.
-      sessionStorage.setItem("playerId", playerId);
+      sessionStorage.setItem("playerId", player_id);
       sessionStorage.setItem("playerName", name.trim());
-      sessionStorage.setItem("playerSymbol", playerSymbol);
+      sessionStorage.setItem("playerSymbol", player_symbol);
+      sessionStorage.setItem("playerToken", player_token);
       sessionStorage.setItem("isHost", "false");
 
-      router.push(`/game/${gameCode}`);
+      router.push(`/game/${game_code}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to join game");
     } finally {
