@@ -9,9 +9,9 @@ interface GameBoardProps {
 }
 
 export function GameBoard({ gameState, myPlayerId, onMove }: GameBoardProps) {
-  const { board, currentTurnPlayerId, status } = gameState;
+  const { board, current_turn_player_id, status } = gameState;
 
-  const isMyTurn = currentTurnPlayerId === myPlayerId;
+  const isMyTurn = current_turn_player_id === myPlayerId;
   const isGameOver = status === "game_over";
 
   return (

@@ -13,7 +13,7 @@ export function CreateGameForm() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!name.trim()) return;
 
@@ -21,17 +21,18 @@ export function CreateGameForm() {
     setError(null);
 
     try {
-      const { gameCode, playerId, playerSymbol } = await createGame(name.trim());
+      const { game_code, player_id, player_symbol, player_token } = await createGame(name.trim());
 
       // Persist session info so the game page can read it without a login system.
       // TODO: REAL AUTH — if you add authentication, store the player's JWT/session
       // here instead of using sessionStorage. The game page reads these keys.
-      sessionStorage.setItem("playerId", playerId);
+      sessionStorage.setItem("playerId", player_id);
       sessionStorage.setItem("playerName", name.trim());
-      sessionStorage.setItem("playerSymbol", playerSymbol);
+      sessionStorage.setItem("playerSymbol", player_symbol);
+      sessionStorage.setItem("playerToken", player_token);
       sessionStorage.setItem("isHost", "true");
 
-      router.push(`/game/${gameCode}`);
+      router.push(`/game/${game_code}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create game");
     } finally {
